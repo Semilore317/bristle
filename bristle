@@ -1,39 +1,52 @@
 #!/usr/bin/env bash
 
-# refresher list 
-# $0 - the name of the script
-# $# - args.length
-# $1 - the first argument
-# $2 - the second argument
-
-# find -P .         - scans the current directory and leaves sym links
-# type d            - matches directories
-# name dir_name     - matches entries whose name is provided
-# prune             - for a matching directory, skip walking through it's contents
-# shift             - removes the first positional argument and renumbers the rest... also decrements $#
-# eq                - equal
-# gt                - greater than
-
-
-# handle no arguments and --help
+# show usage with no args or with --help alone
 if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
-  printf '%s\n' 'Usage: bristle [--help | scan ]'
-  exit 0
+	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY]]'
+	exit 0
 fi
 
-# Run the scan
+if [[ "$1" == scan ]]; then
+	# consume "scan" so $# counts only its arguments
+	shift
 
-# 1. JS/TS projects
-if [[ $# -eq 1 && "$1" == scan ]]; then
-  find -P . -type d -name node_modules -prune -print
-  exit $?
+	if [[ $# -gt 1 ]]; then
+		printf '%s\n' 'Usage: bristle scan [DIRECTORY]' >&2
+		exit 2
+	fi
+
+	# default to the current directory when the argument is omitted.
+	directory=.
+	if [[ $# -eq 1 ]]; then
+		directory="$1"
+	fi
+
+	# validate the starting directory before running find
+	if [[ -z "$directory" ]]; then
+		printf '%s\n' 'Directory must not be empty' >&2
+		exit 2
+	fi
+
+	if [[ ! -d "$directory" ]]; then # -d is true when the path points to a directory
+		printf 'Not a directory: %s\n' "$directory" >&2
+		exit 2
+	fi
+
+	# make paths that resemblel find options or expressions explicit
+	case "$directory" in
+		-* | '!' | '(' ) directory="./$directory" ;;
+	esac
+
+	# skip symlinks and print the build files without descending into them.
+	find -P "$directory" -type d -name node_modules -prune -print
+	exit $?
 fi
 
-if [[ "$1" == --help || "$1" == scan ]]; then
-  shift
+# flag unexpected args
+
+if [[ "$1" == --help ]]; then
+	shift
 fi
 
-if [[ $# -gt 0 ]]; then
-  printf 'Unknown Argument: %s\n' "$1" >&2
-  exit 2
-fi
+printf 'Unknown Argument: %s\n' "$1" >&2
+exit 2
