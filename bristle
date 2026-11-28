@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+
+# refresher list 
+# $0 - the name of the script
+# $# - args.length
+# $1 - the first argument
+# $2 - the second argument
+
+# find -P .         - scans the current directory and leaves sym links
+# type d            - matches directories
+# name dir_name     - matches entries whose name is provided
+# prune             - for a matching directory, skip walking through it's contents
+# shift             - removes the first positional argument and renumbers the rest... also decrements $#
+# eq                - equal
+# gt                - greater than
+
+
+# handle no arguments and --help
+if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
+  printf '%s\n' 'Usage: bristle [--help | scan ]'
+  exit 0
+fi
+
+# Run the scan
+
+# 1. JS/TS projects
+if [[ $# -eq 1 && "$1" == scan ]]; then
+  find -P . -type d -name node_modules -prune -print
+  exit $?
+fi
+
+if [[ "$1" == --help || "$1" == scan ]]; then
+  shift
+fi
+
+if [[ $# -gt 0 ]]; then
+  printf 'Unknown Argument: %s\n' "$1" >&2
+  exit 2
+fi
