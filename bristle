@@ -38,12 +38,36 @@ if [[ "$1" == scan ]]; then
 	esac
 
 	# skip symlinks and print the build files without descending into them.
-	find -P "$directory" -type d -name node_modules -prune -print
+	# hardcoding constansts for now...
+	# 
+	# bash is weird with comments :(...i'd have added it inside the code but this is the HL overview
+	# prune git internals and editor-managed directories
+	# detect node_modules directories with a sibling package.json
+	# do not descend into mached artifact directories
+	# TODO: Make exclusions configurable
+	find -P "$directory" \
+		-type d \( \
+			-name .git \
+			-o -name .idea \
+			-o -name .vscode \
+			-o -name .cache \
+			-o -name .local \
+			-o -name .config \
+			-o -name .vscode-server-insiders \
+			-o -name .nvm \
+			-o -name .opencode \
+			-o -name .codex \
+			-o -name .vscode-server \
+			-o -name .cursor \
+			-o -name .cursor-server \
+		\)	-prune \
+		-o \
+		-type d -name node_modules -prune \
+		-exec test -f '{}/../package.json' \; -print
 	exit $?
 fi
 
 # flag unexpected args
-
 if [[ "$1" == --help ]]; then
 	shift
 fi
