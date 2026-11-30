@@ -1,5 +1,8 @@
 #!/usr/bin/env bash
 
+# propagate pipeline failures instead of checking only the last command
+set -o pipefail
+
 # show usage with no args or with --help alone
 if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
 	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY]]'
@@ -27,43 +30,60 @@ if [[ "$1" == scan ]]; then
 		exit 2
 	fi
 
-	if [[ ! -d "$directory" ]]; then # -d is true when the path points to a directory
+	if [[ ! -d "$directory" ]]; then 
 		printf 'Not a directory: %s\n' "$directory" >&2
 		exit 2
 	fi
 
-	# make paths that resemblel find options or expressions explicit
+	# make paths that resemble find options or expressions explicit
 	case "$directory" in
-		-* | '!' | '(' ) directory="./$directory" ;;
+	-* | '!' | '(') directory="./$directory" ;;
 	esac
 
-	# skip symlinks and print the build files without descending into them.
-	# hardcoding constansts for now...
-	# 
-	# bash is weird with comments :(...i'd have added it inside the code but this is the HL overview
+	# Discover regenerable artifacts without following symlinks
 	# prune git internals and editor-managed directories
-	# detect node_modules directories with a sibling package.json
-	# do not descend into mached artifact directories
 	# TODO: Make exclusions configurable
-	find -P "$directory" \
+	 
+	# buffer the report until discovery and measurement both succeed
+	# prevents displaying incomplete totals if find or du fail
+	report=$(find -P "$directory" \
 		-type d \( \
-			-name .git \
-			-o -name .idea \
-			-o -name .vscode \
-			-o -name .cache \
-			-o -name .local \
-			-o -name .config \
-			-o -name .vscode-server-insiders \
-			-o -name .nvm \
-			-o -name .opencode \
-			-o -name .codex \
-			-o -name .vscode-server \
-			-o -name .cursor \
-			-o -name .cursor-server \
-		\)	-prune \
+		-name .git \
+		-o -name .idea \
+		-o -name .vscode \
+		-o -name .cache \
+		-o -name .local \
+		-o -name .config \
+		-o -name .vscode-server-insiders \
+		-o -name .nvm \
+		-o -name .opencode \
+		-o -name .codex \
+		-o -name .vscode-server \
+		-o -name .cursor \
+		-o -name .cursor-server \
+		\) -prune \
 		-o \
 		-type d -name node_modules -prune \
-		-exec test -f '{}/../package.json' \; -print
+		-exec test -f '{}/../package.json' \; -print0 | {
+		total=0
+
+		# read the NUL-delimited paths to preserve whitespace and special characters
+		while IFS= read -r -d '' artifact; do
+			# extract the numeric size preceding the first tab in du's output
+			usage=$(du -sk -- "$artifact") || exit 1
+			size="${usage%%$'\t'*}"
+
+			# escape unusual path characters to keep each artifact on one line
+			printf '%s KiB\t%q\n' "$size" "$artifact"
+
+			total=$((total + size))
+		done
+
+		printf 'Total: %s KiB\n' "$total"
+	}) || exit $?
+
+	# publish report only after pipeline succeeds
+	printf '%s\n' "$report"
 	exit $?
 fi
 
