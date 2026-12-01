@@ -36,13 +36,13 @@ discover_artifacts() {
 		-type d -name __pycache__ -prune -print0 \
 		-o \
 		-type d -name target \( \
-			-exec test -f '{}/../pom.xml' \; \
-			-o -exec test -f '{}/../Cargo.toml' \; \
+		-exec test -f '{}/../pom.xml' \; \
+		-o -exec test -f '{}/../Cargo.toml' \; \
 		\) -prune -print0 \
 		-o \
 		-type d -name build \( \
-			-exec test -f '{}/../build.gradle' \; \
-			-o -exec test -f '{}/../build.gradle.kts' \; \
+		-exec test -f '{}/../build.gradle' \; \
+		-o -exec test -f '{}/../build.gradle.kts' \; \
 		\) -prune -print0 \
 		-o \
 		-type d \
@@ -84,11 +84,11 @@ report_usage() {
 }
 
 # Validate and normalize a directory argument
-validate_directory(){
+validate_directory() {
 	local directory=.
 
 	if [[ $# -gt 1 ]]; then
-		printf '%s\n' 'Usage: bristle scan [DIRECTORY]' >&2
+		printf '%s\n' 'Expected at most one directory argument' >&2
 		return 2
 	fi
 
@@ -108,7 +108,7 @@ validate_directory(){
 
 	# Make paths resembling find options or expressions explicit
 	case "$directory" in
-	-* | '!' | '(') directory="./$directory";;
+	-* | '!' | '(') directory="./$directory" ;;
 	esac
 
 	printf '%s' "$directory"
@@ -128,17 +128,82 @@ scan() {
 
 	printf '%s\n' "$report"
 }
+
+# preview artifacts eligible for cleanup
+clean() {
+	local directory report candidate_file answer 
+	local -a artifacts=()
+
+	directory=$(validate_directory "$@" && printf '.') || return $?
+	directory="${directory%.}"
+
+	# buffer discovery results and check for failure
+	candidate_file=$(mktemp) || return 1
+
+	if ! discover_artifacts "$directory" >"$candidate_file"; then
+		rm -f -- "$candidate_file"
+		printf '%s\n' 'Artifact discovery failed' >&2
+		return 1
+	fi
+
+	# load exact paths into the array
+	if ! mapfile -d '' -t artifacts <"$candidate_file"; then
+		rm -f -- "$candidate_file"
+		return 1
+	fi
+
+	rm -f -- "$candidate_file" || return 1
+
+	if [[ ${#artifacts[@]} -eq 0 ]]; then
+		printf '%s\n' 'No artifacts found'
+		return 0
+	fi
+
+	# generate the report from the collected candidates
+	report=$(printf '%s\0' "${artifacts[@]}" | report_usage) || return $?
+
+	printf 'Found %s potential cleanup candidates: \n\n' "${#artifacts[@]}"
+	printf '%s\n' "$report"
+
+	# refuse confirmation from non-interactive input
+	if [[ ! -t 0 ]]; then
+		printf '%s\n' 'Cleanup requires interactive input' >&2
+		return 1
+	fi
+
+	printf '\nType "yes" to confirm cleanup: '
+
+	if ! IFS= read -r answer; then
+		printf '\n%s\n' 'Cleanup cancelled'
+		return 0
+	fi
+
+	if [[ "$answer" != yes ]]; then
+		printf '%s\n' 'Cleanup cancelled'
+		return 0
+	fi
+
+	printf '%s\n' 'Cleanup confirmed (deletion not implemented)'
+}
+
 # show usage with no args or with --help alone
 if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
-	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY]]'
+	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY] | clean [DIRECTORY]]'
 	exit 0
 fi
 
-if [[ "$1" == scan ]]; then
+case "$1" in
+scan)
 	shift
 	scan "$@"
 	exit $?
-fi
+	;;
+clean)
+	shift
+	clean "$@"
+	exit $?
+	;;
+esac
 
 # flag unexpected args
 if [[ "$1" == --help ]]; then
