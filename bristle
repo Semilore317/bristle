@@ -3,56 +3,21 @@
 # propagate pipeline failures instead of checking only the last command
 set -o pipefail
 
-# show usage with no args or with --help alone
-if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
-	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY]]'
-	exit 0
-fi
+# discover regenerable artifacts without following symlinks
+# prune git internals and editor-managed directories
+# TODO: make exclusions configurable
+discover_artifacts() {
+	local directory="$1"
 
-if [[ "$1" == scan ]]; then
-	# consume "scan" so $# counts only its arguments
-	shift
-
-	if [[ $# -gt 1 ]]; then
-		printf '%s\n' 'Usage: bristle scan [DIRECTORY]' >&2
-		exit 2
-	fi
-
-	# default to the current directory when the argument is omitted.
-	directory=.
-	if [[ $# -eq 1 ]]; then
-		directory="$1"
-	fi
-
-	# validate the starting directory before running find
-	if [[ -z "$directory" ]]; then
-		printf '%s\n' 'Directory must not be empty' >&2
-		exit 2
-	fi
-
-	if [[ ! -d "$directory" ]]; then
-		printf 'Not a directory: %s\n' "$directory" >&2
-		exit 2
-	fi
-
-	# make paths that resemble find options or expressions explicit
-	case "$directory" in
-	-* | '!' | '(') directory="./$directory" ;;
-	esac
-
-	# Discover regenerable artifacts without following symlinks
-	# prune git internals and editor-managed directories
-	# TODO: Make exclusions configurable
-
-	# buffer the report until discovery and measurement both succeed
-	# prevents displaying incomplete totals if find or du fail
-	# variables intentionally expand inside the child bash process
+	# variables intentionally expand inside child bash process
 	# shellcheck disable=SC2016
-	report=$(find -P "$directory" \
+
+	find -P "$directory" \
 		-type d \( \
 		-name .git \
 		-o -name .idea \
 		-o -name .vscode \
+		-o -name .vscode-insiders \
 		-o -name .cache \
 		-o -name .local \
 		-o -name .config \
@@ -95,26 +60,83 @@ if [[ "$1" == scan ]]; then
 			done
 			exit 1
 		' _ '{}' \; \
-		-prune -print0 | {
-		total=0
+		-prune -print0
+}
 
-		# read the NUL-delimited paths to preserve whitespace and special characters
-		while IFS= read -r -d '' artifact; do
-			# extract the numeric size preceding the first tab in du's output
-			usage=$(du -sk -- "$artifact") || exit 1
-			size="${usage%%$'\t'*}"
+# calculate disk usage from a stream of NUL-delimited artifact paths
+report_usage() {
+	local total=0
+	local artifact usage size
 
-			# escape unusual path characters to keep each artifact on one line
-			printf '%s KiB\t%q\n' "$size" "$artifact"
+	# preserver whitespace and special characters in paths
+	while IFS= read -r -d '' artifact; do
+		# extract the numeric size preceding the first tab
+		usage=$(du -sk -- "$artifact") || return 1
+		size="${usage%%$'\t'*}"
 
-			total=$((total + size))
-		done
+		# escape unusual characters to keep each artifact on one line
+		printf '%s KiB\t%q\n' "$size" "$artifact"
 
-		printf 'Total: %s KiB\n' "$total"
-	}) || exit $?
+		total=$((total + size))
+	done
 
-	# publish report only after pipeline succeeds
+	printf 'Total: %s KiB\n' "$total"
+}
+
+# Validate and normalize a directory argument
+validate_directory(){
+	local directory=.
+
+	if [[ $# -gt 1 ]]; then
+		printf '%s\n' 'Usage: bristle scan [DIRECTORY]' >&2
+		return 2
+	fi
+
+	if [[ $# -eq 1 ]]; then
+		directory="$1"
+	fi
+
+	if [[ -z "$directory" ]]; then
+		printf '%s\n' 'Directory must not be empty' >&2
+		return 2
+	fi
+
+	if [[ ! -d "$directory" ]]; then
+		printf 'Not a directory: %s\n' "$directory" >&2
+		return 2
+	fi
+
+	# Make paths resembling find options or expressions explicit
+	case "$directory" in
+	-* | '!' | '(') directory="./$directory";;
+	esac
+
+	printf '%s' "$directory"
+}
+
+# discover artifacts and publish their disk usage
+scan() {
+	local directory report
+
+	# preserve trailing newlines in directory paths using a sentinel
+	directory=$(validate_directory "$@" && printf '.') || return $?
+	directory="${directory%.}"
+
+	# buffer the report until discovery and measurement both succeed
+	# prevent displaying incomplete totals if find or du fail
+	report=$(discover_artifacts "$directory" | report_usage) || return $?
+
 	printf '%s\n' "$report"
+}
+# show usage with no args or with --help alone
+if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
+	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY]]'
+	exit 0
+fi
+
+if [[ "$1" == scan ]]; then
+	shift
+	scan "$@"
 	exit $?
 fi
 
