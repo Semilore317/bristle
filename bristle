@@ -74,7 +74,13 @@ if [[ "$1" == scan ]]; then
 		-type d -name build \( \
 			-exec test -f '{}/../build.gradle' \; \
 			-o -exec test -f '{}/../build.gradle.kts' \; \
-		\) -prune -print0 | {
+		\) -prune -print0 \
+		-o \
+		-type d \
+		-exec test -f '{}/CMakeCache.txt' \; \
+		-exec test -d '{}/CMakeFiles' \; \
+		! -exec test -f '{}/CMakeLists.txt' \; \
+		-prune -print0| {
 		total=0
 
 		# read the NUL-delimited paths to preserve whitespace and special characters
