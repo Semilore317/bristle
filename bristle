@@ -30,7 +30,7 @@ if [[ "$1" == scan ]]; then
 		exit 2
 	fi
 
-	if [[ ! -d "$directory" ]]; then 
+	if [[ ! -d "$directory" ]]; then
 		printf 'Not a directory: %s\n' "$directory" >&2
 		exit 2
 	fi
@@ -43,9 +43,11 @@ if [[ "$1" == scan ]]; then
 	# Discover regenerable artifacts without following symlinks
 	# prune git internals and editor-managed directories
 	# TODO: Make exclusions configurable
-	 
+
 	# buffer the report until discovery and measurement both succeed
 	# prevents displaying incomplete totals if find or du fail
+	# variables intentionally expand inside the child bash process
+	# shellcheck disable=SC2016
 	report=$(find -P "$directory" \
 		-type d \( \
 		-name .git \
@@ -65,11 +67,13 @@ if [[ "$1" == scan ]]; then
 		-o \
 		-type d -name node_modules -prune \
 		-exec test -f '{}/../package.json' \; -print0 \
-	 	-o \
+		-o \
 		-type d -name __pycache__ -prune -print0 \
 		-o \
-		-type d -name target \
-		-exec test -f '{}/../pom.xml' \; -prune -print0 \
+		-type d -name target \( \
+			-exec test -f '{}/../pom.xml' \; \
+			-o -exec test -f '{}/../Cargo.toml' \; \
+		\) -prune -print0 \
 		-o \
 		-type d -name build \( \
 			-exec test -f '{}/../build.gradle' \; \
@@ -80,7 +84,18 @@ if [[ "$1" == scan ]]; then
 		-exec test -f '{}/CMakeCache.txt' \; \
 		-exec test -d '{}/CMakeFiles' \; \
 		! -exec test -f '{}/CMakeLists.txt' \; \
-		-prune -print0| {
+		-prune -print0 \
+		-o \
+		-type d \( -name bin -o -name obj \) \
+		-exec bash -c '
+			for project in "$1"/../*.csproj; do
+				if [[ -f "$project" ]]; then
+					exit 0
+				fi
+			done
+			exit 1
+		' _ '{}' \; \
+		-prune -print0 | {
 		total=0
 
 		# read the NUL-delimited paths to preserve whitespace and special characters
