@@ -54,17 +54,19 @@ if [[ "$1" == scan ]]; then
 		-o -name .cache \
 		-o -name .local \
 		-o -name .config \
+		-o -name .vscode-server \
 		-o -name .vscode-server-insiders \
 		-o -name .nvm \
 		-o -name .opencode \
 		-o -name .codex \
-		-o -name .vscode-server \
 		-o -name .cursor \
 		-o -name .cursor-server \
 		\) -prune \
 		-o \
 		-type d -name node_modules -prune \
-		-exec test -f '{}/../package.json' \; -print0 | {
+		-exec test -f '{}/../package.json' \; -print0 \
+	 	-o \
+		-type d -name __pycache__ -prune -print0 | {
 		total=0
 
 		# read the NUL-delimited paths to preserve whitespace and special characters
