@@ -8,11 +8,12 @@ set -o pipefail
 # TODO: make exclusions configurable
 discover_artifacts() {
 	local directory="$1"
+	shift
 
 	# variables intentionally expand inside child bash process
 	# shellcheck disable=SC2016
 
-	find -P "$directory" \
+	find -P "$directory" "$@" \
 		-type d \( \
 		-name .git \
 		-o -name .idea \
@@ -68,14 +69,14 @@ report_usage() {
 	local total=0
 	local artifact usage size
 
-	# preserver whitespace and special characters in paths
+	# preserve whitespace and special characters in paths
 	while IFS= read -r -d '' artifact; do
 		# extract the numeric size preceding the first tab
 		usage=$(du -sk -- "$artifact") || return 1
 		size="${usage%%$'\t'*}"
 
 		# escape unusual characters to keep each artifact on one line
-		printf '%s KiB\t%q\n' "$size" "$artifact"
+		printf '%s KiB\t%q\n' "$size" "$artifact" || return 1
 
 		total=$((total + size))
 	done
@@ -83,7 +84,7 @@ report_usage() {
 	printf 'Total: %s KiB\n' "$total"
 }
 
-# Validate and normalize a directory argument
+# validate and normalize a directory argument
 validate_directory() {
 	local directory=.
 
@@ -106,12 +107,130 @@ validate_directory() {
 		return 2
 	fi
 
-	# Make paths resembling find options or expressions explicit
+	# make paths resembling find options or expressions explicit
 	case "$directory" in
 	-* | '!' | '(') directory="./$directory" ;;
 	esac
 
 	printf '%s' "$directory"
+}
+
+# reject paths whose resolution involves symbolic links
+is_safe_path() {
+	local path="$1"
+	local physical lexical
+
+	# reject parent-directory traversal
+	case "/$path/" in
+	*/../*) return 1 ;;
+	esac
+
+	physical=$(realpath -e -- "$path" && printf '.') || return 1
+	lexical=$(realpath -s -e -- "$path" && printf '.') || return 1
+
+	[[ "$physical" == "$lexical" ]]
+}
+
+# reject candidates containing mounted filesystems
+# return 2 if mount inspection fails
+has_no_mounts() {
+	local artifact="$1"
+	local absolute mounts mount
+
+	absolute=$(realpath -e -- "$artifact" && printf '.') || return 2
+	absolute="${absolute%$'\n.'}"
+
+	mounts=$(findmnt --kernel --raw --noheadings --output TARGET) || return 2
+
+	[[ -n "$mounts" ]] || return 2
+
+	while IFS= read -r mount; do
+		# decode findmnt's escaped path characters
+		mount=$(printf '%b.' "$mount") || return 2
+		mount="${mount%.}"
+
+		if [[ "$mount" == "$absolute" ||
+			"$mount" == "$absolute/"* ]]; then
+			return 1
+		fi
+	done <<<"$mounts"
+
+	return 0
+}
+
+# determine whether an artifact is eligible for cleanup
+is_cleanup_candidate() {
+	local artifact="$1"
+	local name="${artifact##*/}"
+	local file
+
+	# reject missing directories and symbolic links
+	[[ -d "$artifact" && ! -L "$artifact" ]] || return 1
+
+	# reject paths that resolve through symbolic links
+	is_safe_path "$artifact" || return 1
+
+	case "$name" in
+	node_modules)
+		[[ -f "$artifact/../package.json" ]]
+		return $?
+		;;
+
+	__pycache__)
+		for file in "$artifact"/*.pyc; do
+			if [[ -f "$file" && ! -L "$file" ]]; then
+				return 0
+			fi
+		done
+		return 1
+		;;
+
+	target)
+		if [[ -f "$artifact/../Cargo.toml" &&
+			-f "$artifact/CACHEDIR.TAG" &&
+			! -L "$artifact/CACHEDIR.TAG" ]]; then
+			return 0
+		fi
+
+		if [[ -f "$artifact/../pom.xml" &&
+			-d "$artifact/maven-status" &&
+			! -L "$artifact/maven-status" ]]; then
+			return 0
+		fi
+
+		return 1
+		;;
+
+	bin | build)
+		return 1
+		;;
+
+	obj)
+		if [[ -f "$artifact/project.assets.json" &&
+			! -L "$artifact/project.assets.json" ]]; then
+			for file in "$artifact"/../*.csproj; do
+				if [[ -f "$file" ]]; then
+					return 0
+				fi
+			done
+		fi
+
+		return 1
+		;;
+	esac
+
+	# CMake output directories can have arbitrary names
+	if [[ -f "$artifact/CMakeCache.txt" &&
+		! -L "$artifact/CMakeCache.txt" &&
+		-d "$artifact/CMakeFiles" &&
+		! -L "$artifact/CMakeFiles" &&
+		! -e "$artifact/CMakeLists.txt" &&
+		! -L "$artifact/CMakeLists.txt" ]]; then
+		return 0
+	fi
+
+	# reject everything else by default
+	return 1
 }
 
 # discover artifacts and publish their disk usage
@@ -123,55 +242,143 @@ scan() {
 	directory="${directory%.}"
 
 	# buffer the report until discovery and measurement both succeed
-	# prevent displaying incomplete totals if find or du fail
 	report=$(discover_artifacts "$directory" | report_usage) || return $?
 
 	printf '%s\n' "$report"
 }
 
-# preview artifacts eligible for cleanup
-clean() {
-	local directory report candidate_file answer 
+# revalidate an approved candidate before deletion
+revalidate_candidate() {
+	local artifact="$1"
+	local expected_identity="$2"
+	local identity
+
+	if ! is_cleanup_candidate "$artifact"; then
+		printf 'Candidate no longer eligible: %q\n' "$artifact" >&2
+		return 1
+	fi
+
+	if ! has_no_mounts "$artifact"; then
+		printf 'Candidate failed mount safety check: %q\n' "$artifact" >&2
+		return 1
+	fi
+
+	identity=$(stat -c '%d:%i' -- "$artifact") || return 1
+
+	if [[ "$identity" != "$expected_identity" ]]; then
+		printf 'Candidate identity changed: %q\n' "$artifact" >&2
+		return 1
+	fi
+
+	return 0
+}
+
+# preview and interactively remove eligible artifacts
+clean() (
+	local directory report candidate_file answer artifact identity i
+	local root_device artifact_device mount_status
 	local -a artifacts=()
+	local -a candidates=()
+	local -a identities=()
 
 	directory=$(validate_directory "$@" && printf '.') || return $?
 	directory="${directory%.}"
 
+	# require an interactive terminal for input and output
+	if [[ ! -t 0 || ! -t 1 ]]; then
+		printf '%s\n' 'Cleanup requires interactive input and output' >&2
+		return 1
+	fi
+
+	# reject unsafe starting directories
+	if ! is_safe_path "$directory"; then
+		printf 'Unsafe cleanup directory: %q\n' "$directory" >&2
+		return 1
+	fi
+
+	# normalize the starting directory to an absolute path
+	directory=$(realpath -e -- "$directory" && printf '.') || return 1
+	directory="${directory%$'\n.'}"
+
+	root_device=$(stat -c '%d' -- "$directory") || return 1
+
 	# buffer discovery results and check for failure
 	candidate_file=$(mktemp) || return 1
 
-	if ! discover_artifacts "$directory" >"$candidate_file"; then
-		rm -f -- "$candidate_file"
+	# clean up temporary data on exit or interruption
+	trap 'rm -f -- "$candidate_file"' EXIT
+	trap 'exit 130' INT
+	trap 'exit 143' TERM
+	trap 'exit 129' HUP
+
+	# do not descend into other filesystems
+	if ! discover_artifacts "$directory" -xdev >"$candidate_file"; then
 		printf '%s\n' 'Artifact discovery failed' >&2
 		return 1
 	fi
 
 	# load exact paths into the array
 	if ! mapfile -d '' -t artifacts <"$candidate_file"; then
-		rm -f -- "$candidate_file"
 		return 1
 	fi
 
 	rm -f -- "$candidate_file" || return 1
+	trap - EXIT
 
-	if [[ ${#artifacts[@]} -eq 0 ]]; then
-		printf '%s\n' 'No artifacts found'
+	# retain eligible artifacts and record their identities
+	for artifact in "${artifacts[@]}"; do
+		# never delete the starting directory itself
+		if [[ "$artifact" == "$directory" ]]; then
+			continue
+		fi
+
+		if ! is_cleanup_candidate "$artifact"; then
+			continue
+		fi
+
+		identity=$(stat -c '%d:%i' -- "$artifact") || return 1
+		artifact_device="${identity%%:*}"
+
+		if [[ "$artifact_device" != "$root_device" ]]; then
+			continue
+		fi
+
+		# reject mounted candidates and abort on inspection failures
+		has_no_mounts "$artifact"
+		mount_status=$?
+
+		case "$mount_status" in
+		0) ;;
+		1)
+			continue
+			;;
+		*)
+			printf 'Mount inspection failed: %q\n' "$artifact" >&2
+			return 1
+			;;
+		esac
+
+		candidates+=("$artifact")
+		identities+=("$identity")
+	done
+
+	if [[ ${#candidates[@]} -eq 0 ]]; then
+		printf '%s\n' 'No eligible cleanup candidates found'
 		return 0
 	fi
 
 	# generate the report from the collected candidates
-	report=$(printf '%s\0' "${artifacts[@]}" | report_usage) || return $?
+	report=$(printf '%s\0' "${candidates[@]}" | report_usage) || return $?
 
-	printf 'Found %s potential cleanup candidates: \n\n' "${#artifacts[@]}"
-	printf '%s\n' "$report"
+	printf 'Found %s potential cleanup candidates:\n' \
+		"${#candidates[@]}" || return 1
 
-	# refuse confirmation from non-interactive input
-	if [[ ! -t 0 ]]; then
-		printf '%s\n' 'Cleanup requires interactive input' >&2
-		return 1
-	fi
+	printf 'Skipped %s artifacts that did not meet cleanup criteria.\n\n' \
+		"$((${#artifacts[@]} - ${#candidates[@]}))" || return 1
 
-	printf '\nType "yes" to confirm cleanup: '
+	printf '%s\n' "$report" || return 1
+
+	printf '\nType "yes" to confirm cleanup: ' || return 1
 
 	if ! IFS= read -r answer; then
 		printf '\n%s\n' 'Cleanup cancelled'
@@ -183,8 +390,38 @@ clean() {
 		return 0
 	fi
 
-	printf '%s\n' 'Cleanup confirmed (deletion not implemented)'
-}
+	# revalidate every approved candidate before removing anything
+	for i in "${!candidates[@]}"; do
+		revalidate_candidate "${candidates[i]}" \
+			"${identities[i]}" || return 1
+	done
+
+	# remove only the approved candidates
+	local removed=0
+
+	for i in "${!candidates[@]}"; do
+		artifact="${candidates[i]}"
+
+		# revalidate immediately before removal
+		revalidate_candidate "$artifact" \
+			"${identities[i]}" || return 1
+
+		if ! rm -rf --one-file-system --preserve-root=all -- "$artifact"; then
+			printf 'Failed to remove: %q\n' "$artifact" >&2
+			return 1
+		fi
+
+		if [[ -e "$artifact" || -L "$artifact" ]]; then
+			printf 'Candidate was not completely removed: %q\n' "$artifact" >&2
+			return 1
+		fi
+
+		printf 'Removed: %q\n' "$artifact"
+		removed=$((removed + 1))
+	done
+
+	printf '\nCleanup complete. Removed %s artifacts.\n' "$removed"
+)
 
 # show usage with no args or with --help alone
 if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
