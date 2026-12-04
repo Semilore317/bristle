@@ -386,7 +386,7 @@ revalidate_candidate() {
 # preview and interactively remove eligible artifacts
 clean() (
 	local directory report candidate_file answer artifact identity i
-	local root_device artifact_device exclusion_status exclusion_status
+	local root_device artifact_device mount_status exclusion_status
 	local -a artifacts=()
 	local -a candidates=()
 	local -a identities=()
@@ -460,6 +460,21 @@ clean() (
 			continue
 		fi
 
+		# reject mounted candidates and abort an inspection failures
+		has_no_mounts "$artifact"
+		mount_status=$?
+
+		case  "$mount_status" in
+			0) ;;
+			1)
+				continue
+				;;
+			*)
+				printf 'Mount inspection failed: %q\n' "$artifact" >&2
+				return 1
+				;;
+		esac
+		
 		# check for excluded descendants
 		has_no_excluded_descendants "$artifact"
 		exclusion_status=$?
