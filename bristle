@@ -3,33 +3,55 @@
 # propagate pipeline failures instead of checking only the last command
 set -o pipefail
 
+# construct find arguments for directory exclusions
+build_exclusion_args() {
+	local -a exclusions=(
+		.git
+		.idea
+		.vscode
+		.vscode-server
+		.vscode-insiders
+		.vscode-server-insiders
+		.cache
+		.local
+		.config
+		.nvm
+		.opencode
+		.codex
+		.cursor
+		.cursor-server
+	)
+
+	exclusions+=("${user_exclusions[@]}")
+
+	local exclusion escaped_exclusion
+
+	for exclusion in "${exclusions[@]}"; do
+		if [[ ${#exclusion_args[@]} -gt 0 ]]; then
+			exclusion_args+=(-o)
+		fi
+
+		escaped_exclusion=$(escape_glob "$exclusion" && printf '.') || return 1
+		escaped_exclusion="${escaped_exclusion%.}"
+
+		exclusion_args+=(-name "$escaped_exclusion")
+	done
+}
+
 # discover regenerable artifacts without following symlinks
 # prune git internals and editor-managed directories
-# TODO: make exclusions configurable
 discover_artifacts() {
 	local directory="$1"
 	shift
+
+	local -a exclusion_args=()
+	build_exclusion_args || return 1
 
 	# variables intentionally expand inside child bash process
 	# shellcheck disable=SC2016
 
 	find -P "$directory" "$@" \
-		-type d \( \
-		-name .git \
-		-o -name .idea \
-		-o -name .vscode \
-		-o -name .vscode-insiders \
-		-o -name .cache \
-		-o -name .local \
-		-o -name .config \
-		-o -name .vscode-server \
-		-o -name .vscode-server-insiders \
-		-o -name .nvm \
-		-o -name .opencode \
-		-o -name .codex \
-		-o -name .cursor \
-		-o -name .cursor-server \
-		\) -prune \
+		-type d \( "${exclusion_args[@]}" \) -prune \
 		-o \
 		-type d -name node_modules -prune \
 		-exec test -f '{}/../package.json' \; -print0 \
@@ -62,6 +84,64 @@ discover_artifacts() {
 			exit 1
 		' _ '{}' \; \
 		-prune -print0
+}
+
+# escape glob metacharacters for literal find -name matching
+escape_glob() {
+	local name="$1"
+
+	name="${name//\\/\\\\}"
+	name="${name//\*/\\*}"
+	name="${name//\?/\\?}"
+	name="${name//\[/\\[}"
+	name="${name//\]/\\]}"
+
+	printf '%s' "$name"
+}
+
+# parse shared command-line options and directory arguments
+parse_arguments() {
+	local command="$1"
+	shift
+
+	while [[ $# -gt 0 ]]; do
+		case "$1" in
+		--exclude)
+			if [[ $# -lt 2 ]]; then
+				printf '%s\n' '--exclude requires a directory name' >&2
+				return 2
+			fi
+
+			if [[ -z "$2" || "$2" == */* || "$2" == "." || "$2" == ".." || "$2" == --* ]]; then
+				printf 'Invalid exclusion name: %q\n' "$2" >&2
+				return 2
+			fi
+
+			user_exclusions+=("$2")
+			shift 2
+			;;
+
+		--dry-run)
+			if [[ "$command" != clean ]]; then
+				printf '%s\n' '--dry-run is only supported by clean' >&2
+				return 2
+			fi
+
+			dry_run=true
+			shift
+			;;
+
+		--*) # all strings starting with --
+			printf 'Unknown option: %q\n' "$1" >&2
+			return 2
+			;;
+
+		*) # any string
+			directory_args+=("$1")
+			shift
+			;;
+		esac
+	done
 }
 
 # calculate disk usage from a stream of NUL-delimited artifact paths
@@ -158,7 +238,28 @@ has_no_mounts() {
 	return 0
 }
 
-# determine whether an artifact is eligible for cleanup
+# reject candidates containing excluded directories
+# return 2 if inspection fails
+has_no_excluded_descendants() {
+	local artifact="$1"
+	local match
+	local -a exclusion_args=()
+
+	build_exclusion_args || return 2
+
+	match=$(find -P "$artifact" -xdev \
+		-mindepth 1 -type d \
+		\( "${exclusion_args[@]}" \) \
+		-printf 'found' -quit) || return 2
+
+	if [[ -n "$match" ]]; then
+		return 1
+	fi
+
+	return 0
+}
+
+# determine whether an artifact is eligible for leanup
 is_cleanup_candidate() {
 	local artifact="$1"
 	local name="${artifact##*/}"
@@ -236,9 +337,13 @@ is_cleanup_candidate() {
 # discover artifacts and publish their disk usage
 scan() {
 	local directory report
+	local -a user_exclusions=()
+	local -a directory_args=()
+
+	parse_arguments scan "$@" || return $?
 
 	# preserve trailing newlines in directory paths using a sentinel
-	directory=$(validate_directory "$@" && printf '.') || return $?
+	directory=$(validate_directory "${directory_args[@]}" && printf '.') || return $?
 	directory="${directory%.}"
 
 	# buffer the report until discovery and measurement both succeed
@@ -263,6 +368,11 @@ revalidate_candidate() {
 		return 1
 	fi
 
+	if ! has_no_excluded_descendants "$artifact"; then
+		printf 'Candidate failed excluson safety check: %q\n' "$artifact" >&2
+		return 1
+	fi
+
 	identity=$(stat -c '%d:%i' -- "$artifact") || return 1
 
 	if [[ "$identity" != "$expected_identity" ]]; then
@@ -276,16 +386,23 @@ revalidate_candidate() {
 # preview and interactively remove eligible artifacts
 clean() (
 	local directory report candidate_file answer artifact identity i
-	local root_device artifact_device mount_status
+	local root_device artifact_device exclusion_status exclusion_status
 	local -a artifacts=()
 	local -a candidates=()
 	local -a identities=()
+	local -a user_exclusions=()
+	local -a directory_args=()
 
-	directory=$(validate_directory "$@" && printf '.') || return $?
+	local dry_run=false
+
+	# call parse_arguments, passing clean as it's first argument
+	parse_arguments clean "$@" || return $?
+
+	directory=$(validate_directory "${directory_args[@]}" && printf '.') || return $?
 	directory="${directory%.}"
 
-	# require an interactive terminal for input and output
-	if [[ ! -t 0 || ! -t 1 ]]; then
+	# require an interactive terminal unless performing a dry run
+	if [[ "$dry_run" == false && (! -t 0 || ! -t 1) ]]; then
 		printf '%s\n' 'Cleanup requires interactive input and output' >&2
 		return 1
 	fi
@@ -343,17 +460,17 @@ clean() (
 			continue
 		fi
 
-		# reject mounted candidates and abort on inspection failures
-		has_no_mounts "$artifact"
-		mount_status=$?
+		# check for excluded descendants
+		has_no_excluded_descendants "$artifact"
+		exclusion_status=$?
 
-		case "$mount_status" in
+		case "$exclusion_status" in
 		0) ;;
 		1)
 			continue
 			;;
 		*)
-			printf 'Mount inspection failed: %q\n' "$artifact" >&2
+			printf 'Exclusion inspection failed: %q\n' "$artifact" >&2
 			return 1
 			;;
 		esac
@@ -377,6 +494,11 @@ clean() (
 		"$((${#artifacts[@]} - ${#candidates[@]}))" || return 1
 
 	printf '%s\n' "$report" || return 1
+
+	if [[ "$dry_run" == true ]]; then
+		printf '%s\n' 'Dry run complete. No artifacts removed.' || return 1
+		return 0
+	fi
 
 	printf '\nType "yes" to confirm cleanup: ' || return 1
 
@@ -425,7 +547,18 @@ clean() (
 
 # show usage with no args or with --help alone
 if [[ $# -eq 0 || ($# -eq 1 && "$1" == --help) ]]; then
-	printf '%s\n' 'Usage: bristle [--help | scan [DIRECTORY] | clean [DIRECTORY]]'
+	printf '%s\n' \
+		'Usage:' \
+		'  bristle --help' \
+		'  bristle scan [--exclude NAME]... [DIRECTORY]' \
+		'  bristle clean [--dry-run] [--exclude NAME]... [DIRECTORY]' \
+		'' \
+		'Options:' \
+		'  --exclude NAME  Exclude directories matching NAME exactly.' \
+		'                  Repeat this option to exclude multiple names.' \
+		'  --dry-run       Preview cleanup without removing artifacts.' \
+		'' \
+		'Built-in exclusions always apply.'
 	exit 0
 fi
 
